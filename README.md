@@ -105,22 +105,26 @@ Options utiles :
 Interface sombre de type analyseur de spectre, avec en-tête, témoins,
 bandeaux de mesures et panneaux de réglages.
 
-## Aperçu de l'interface
+## Captures d'écran — signal réel HackRF One
+
+Capture réelle effectuée avec le HackRF One à **F0 = 100 MHz**,
+**Fs = 10 Méch/s**, pendant **1 s**, en **int16_le**. La bande 95–105 MHz
+contient plusieurs porteuses FM ; la raie à 100 MHz est le résidu de
+l'oscillateur local.
+
+| Spectre réel | Spectrogramme réel |
+|:---:|:---:|
+| ![Spectre réel HackRF 100 MHz / 10 Méch/s](docs/screenshots/spectrum_real_hackrf_100mhz_10msps.png) | ![Spectrogramme réel HackRF 100 MHz / 10 Méch/s](docs/screenshots/spectrogram_real_hackrf_100mhz_10msps.png) |
+
+**Extraction d'un segment réel** — porteuse à 99,55 MHz, bande 300 kHz.
+
+![Extraction d'un segment réel](docs/screenshots/extraction_real_hackrf_100mhz_10msps.png)
+
+### Autres modes
 
 | Acquisition — HackRF One | Acquisition — RTL-SDR |
 |:---:|:---:|
 | ![Acquisition HackRF One](docs/screenshots/acquisition_hackrf.png) | ![Acquisition RTL-SDR](docs/screenshots/acquisition_rtl.png) |
-
-| Spectre courant | Spectrogramme |
-|:---:|:---:|
-| ![Spectre courant](docs/screenshots/spectrum.png) | ![Spectrogramme](docs/screenshots/spectrogram.png) |
-
-*Signal réel capturé avec le HackRF One — F0 = 100 MHz, Fs = 10 Méch/s
-(capture int16 de 1 s).*
-
-**Extraction d'un segment spatio-temporel**
-
-![Extraction d'un segment IQ](docs/screenshots/extraction.png)
 
 Trois onglets :
 
