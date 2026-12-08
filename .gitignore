@@ -1,0 +1,16 @@
+# Environnement virtuel et caches Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Captures IQ et descripteurs volumineux
+captures/
+*.iq
+*.iq.json
+*.bin
+*.part
+
+# Divers
+*.log
+.DS_Store
