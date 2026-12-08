@@ -115,6 +115,9 @@ bandeaux de mesures et panneaux de réglages.
 |:---:|:---:|
 | ![Spectre courant](docs/screenshots/spectrum.png) | ![Spectrogramme](docs/screenshots/spectrogram.png) |
 
+*Signal réel capturé avec le HackRF One — F0 = 100 MHz, Fs = 10 Méch/s
+(capture int16 de 1 s).*
+
 **Extraction d'un segment spatio-temporel**
 
 ![Extraction d'un segment IQ](docs/screenshots/extraction.png)
