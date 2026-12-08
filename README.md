@@ -3,7 +3,7 @@
 Trois scripts :
 
 - `hackrf_iq_capture.py` : acquisition pilotée directement via `libhackrf`
-  (module Python `hackrf`), écriture en IQ int16 little-endian ;
+  (module Python `hackrf`), écriture en IQ int16 ou float32 little-endian ;
 - `hackrf_iq_viewer.py` : spectre moyenné 1024 points × 128 segments, avec
   un curseur pour parcourir la durée de l'acquisition ;
 - `digitizer_gui.py` : interface Tkinter complète (acquisition, spectre,
@@ -11,7 +11,7 @@ Trois scripts :
 
 ## Environnement virtuel
 
-L'environnement est déjà créé dans `.venv/`. Pour le recréer :
+Créer l'environnement virtuel :
 
 ```bash
 python3 -m venv .venv
@@ -163,7 +163,8 @@ Trois onglets :
      pour tracer un rectangle temps-fréquence, puis clic droit dans le
      rectangle pour ouvrir la fenêtre de nommage. L'extrait est centré sur
      la bande sélectionnée, filtré par FFT, décimé au plus juste (marge de
-     10 %) et écrit en IQ int16 avec un descripteur JSON compatible avec
+     10 %) et écrit en IQ int16 ou float32 (format sélectionnable) avec un
+     descripteur JSON compatible avec
      `../RF_transpondeur_characterization_with_DVB_analysis`. Les extraits
      sont enregistrés par défaut dans le sous-dossier `extracts/` de la
      capture source ;
