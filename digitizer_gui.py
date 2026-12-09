@@ -3,8 +3,8 @@
 """Interface Tkinter « analyseur de spectre » pour HackRF One / USRP B210 /
 RTL-SDR.
 
-Trois onglets
--------------
+Quatre onglets
+--------------
 1. **Acquisition** : choix du numériseur (HackRF One, USRP B210 ou RTL-SDR),
    fréquence, Fs, durée, fichier de sortie. Pour le HackRF : gains LNA/VGA,
    ampli RF et index de l'appareil. Pour l'USRP : gain RX et arguments UHD.
@@ -18,6 +18,12 @@ Trois onglets
    avec nombre de points FFT, nombre de salves, moyennes par colonne, fenêtre
    et détecteur paramétrables. Le slider décale la fenêtre temporelle et
    recalcule l'image. Palette viridis par défaut.
+4. **Live signal** : spectre moyenné et spectrogramme défilant en temps réel,
+   calculés à partir des échantillons délivrés par le numériseur choisi dans
+   l'onglet Acquisition (mêmes fréquence, Fs et gains). Le flux se lance et
+   s'arrête avec un bouton dédié ; les points FFT, le moyennage, le nombre de
+   salves et les fenêtres de pondération sont réglables séparément pour le
+   spectre et le spectrogramme.
 
 Sélection spatio-temporelle : un glisser au clic gauche dans le
 spectrogramme trace un rectangle temps-fréquence ; un clic droit dans ce
@@ -51,6 +57,7 @@ import shutil
 import threading
 import time
 import tkinter as tk
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -65,6 +72,7 @@ from matplotlib.patches import Rectangle
 import hackrf_iq_capture as capture
 import hackrf_iq_viewer as viewer
 import iq_format
+import live_capture
 import rtlsdr_capture
 import usrp_capture
 
@@ -151,6 +159,18 @@ DEFAULT_SG_AVG = 1
 
 SPECTROGRAM_MAX_SIDE = 4096
 SPECTROGRAM_OVERVIEW_COLUMNS = 256
+
+# Live signal : rafraîchissement à 10 Hz et tampon de 65 536 échantillons.
+LIVE_UPDATE_HZ = 10.0
+LIVE_UPDATE_MS = int(round(1000.0 / LIVE_UPDATE_HZ))
+LIVE_MAX_SAMPLES = 65536
+DEFAULT_LIVE_SPEC_NFFT = 1024
+DEFAULT_LIVE_SPEC_AVG = 32
+DEFAULT_LIVE_SG_NFFT = 1024
+DEFAULT_LIVE_SG_COLS = 256
+LIVE_SG_COL_CHOICES = (64, 128, 256, 512, 1024, 2048)
+LIVE_DB_RANGE_DEFAULT = 80
+LIVE_SPEC_DB_RANGE = 80
 
 
 class CaptureAborted(Exception):
@@ -413,6 +433,24 @@ class DigitizerGUI(tk.Tk):
         self._sg_sel_active = False
         self._sg_sel_start: Optional[tuple[float, float]] = None
         self._sg_sel_bounds: Optional[tuple[float, float, float, float]] = None
+
+        # Live signal.
+        self._live_source: Optional[live_capture.LiveAcquisition] = None
+        self._live_buffer: Optional[live_capture.LiveSampleBuffer] = None
+        self._live_start_thread: Optional[threading.Thread] = None
+        self._live_job: Optional[str] = None
+        self._live_running = False
+        self._live_starting = False
+        self._live_token = 0
+        self._live_config: Optional[live_capture.LiveConfig] = None
+        self._live_actual_fs: Optional[float] = None
+        self._live_actual_freq: Optional[float] = None
+        self._live_actual_gain = None
+        self._live_spec_power: deque = deque(maxlen=DEFAULT_LIVE_SPEC_AVG)
+        self._live_sg_data: Optional[np.ndarray] = None
+        self._live_sg_count = 0
+        self._live_vmax: Optional[float] = None
+        self._live_spec_ref: Optional[float] = None
 
         self._setup_style()
         self._build_header()
@@ -685,6 +723,7 @@ class DigitizerGUI(tk.Tk):
         self._build_acquisition_tab()
         self._build_spectrum_tab()
         self._build_spectrogram_tab()
+        self._build_live_tab()
 
     # ------------------------------------------------------------------
     # Onglet 1 : acquisition
@@ -1553,6 +1592,202 @@ class DigitizerGUI(tk.Tk):
         )
 
     # ------------------------------------------------------------------
+    # Onglet 4 : live signal
+    # ------------------------------------------------------------------
+    def _build_live_tab(self) -> None:
+        tab = tk.Frame(self.notebook, bg=C_BG)
+        self.notebook.add(tab, text="LIVE SIGNAL")
+        self._live_tab = tab
+        tab.grid_rowconfigure(1, weight=1)
+        tab.grid_columnconfigure(0, weight=1)
+
+        header = tk.Frame(tab, bg=C_BG)
+        header.grid(row=0, column=0, columnspan=2, sticky="ew",
+                    padx=8, pady=(8, 6))
+        strip, self.live_ro = self._readout_strip(header, [
+            ("digitizer", "NUMÉRISEUR"),
+            ("cf", "FRÉQUENCE"),
+            ("span", "BANDE"),
+            ("gain", "GAIN RX"),
+            ("state", "ÉTAT"),
+            ("rate", "RAFRAÎCHISSEMENT"),
+        ])
+        strip.pack(fill="x")
+
+        plot_holder = tk.Frame(
+            tab, bg=C_PLOT_BG, highlightbackground=C_BORDER,
+            highlightthickness=1,
+        )
+        plot_holder.grid(row=1, column=0, sticky="nsew", padx=(8, 4))
+        self.live_fig = Figure(
+            figsize=(9, 5.7), dpi=100, facecolor=C_BG,
+            layout="constrained",
+        )
+        grid = self.live_fig.add_gridspec(2, 1, height_ratios=(3, 2))
+        self.live_spec_ax = self.live_fig.add_subplot(grid[0, 0])
+        self.live_sg_ax = self.live_fig.add_subplot(grid[1, 0])
+        self._style_axes(self.live_spec_ax)
+        self._style_axes(self.live_sg_ax)
+        self.live_sg_ax.grid(False)
+
+        self.live_spec_ax.set_xlabel("FRÉQUENCE (MHz)")
+        self.live_spec_ax.set_ylabel("AMPLITUDE (dBFS)")
+        self.live_spec_ax.set_title(
+            "SPECTRE MOYENNÉ LIVE", loc="left", color=C_ACCENT,
+            fontsize=10, fontweight="bold",
+        )
+        self._live_spec_line, = self.live_spec_ax.plot(
+            [], [], color=C_TRACE, linewidth=1.1,
+        )
+        self._live_peak_line = self.live_spec_ax.axvline(
+            0.0, color=C_TRACE2, linewidth=0.8,
+            linestyle="--", alpha=0.8,
+        )
+        self._live_peak_dot, = self.live_spec_ax.plot(
+            [], [], marker="v", color=C_TRACE2, markersize=6,
+            linestyle="none",
+        )
+        self._live_peak_text = self.live_spec_ax.text(
+            0.995, 0.97, "", transform=self.live_spec_ax.transAxes,
+            ha="right", va="top", color=C_TRACE2, fontsize=8,
+            bbox=dict(
+                boxstyle="round,pad=0.25", facecolor=C_PANEL,
+                edgecolor=C_BORDER, alpha=0.9,
+            ),
+        )
+        for artist in (
+            self._live_peak_line, self._live_peak_dot,
+            self._live_peak_text,
+        ):
+            artist.set_visible(False)
+
+        self.live_sg_ax.set_xlabel("TEMPS (s)")
+        self.live_sg_ax.set_ylabel("FRÉQUENCE (MHz)")
+        self.live_sg_ax.set_title(
+            "SPECTROGRAMME LIVE", loc="left", color=C_ACCENT,
+            fontsize=10, fontweight="bold",
+        )
+
+        self._live_sg_data = np.full(
+            (DEFAULT_LIVE_SG_NFFT, DEFAULT_LIVE_SG_COLS), -200.0
+        )
+        self._live_sg_count = 0
+        self._live_sg_image = self.live_sg_ax.imshow(
+            self._live_sg_data, aspect="auto", origin="lower",
+            cmap="viridis", interpolation="nearest",
+            extent=(-(DEFAULT_LIVE_SG_COLS - 1) / LIVE_UPDATE_HZ, 0.0,
+                    -1.0, 1.0),
+            vmin=-160.0, vmax=-80.0,
+        )
+        self._live_sg_cbar = self.live_fig.colorbar(
+            self._live_sg_image, ax=self.live_sg_ax, pad=0.01
+        )
+        self._style_colorbar(self._live_sg_cbar)
+
+        self.live_canvas = FigureCanvasTkAgg(
+            self.live_fig, master=plot_holder
+        )
+        self.live_canvas.get_tk_widget().configure(
+            bg=C_PLOT_BG, highlightthickness=0
+        )
+        self.live_canvas.get_tk_widget().pack(fill="both", expand=True)
+
+        side = tk.LabelFrame(
+            tab, text=" RÉGLAGES LIVE ", bg=C_PANEL, fg=C_ACCENT, bd=0,
+            highlightbackground=C_BORDER, highlightthickness=1,
+            font=(MONO, 8, "bold"), padx=10, pady=8,
+        )
+        side.grid(row=1, column=1, sticky="ns", padx=(4, 8))
+
+        self.live_spec_nfft_var = tk.StringVar(
+            value=str(DEFAULT_LIVE_SPEC_NFFT)
+        )
+        self.live_spec_avg_var = tk.StringVar(
+            value=str(DEFAULT_LIVE_SPEC_AVG)
+        )
+        self.live_spec_window_var = tk.StringVar(value="Hann")
+        self.live_sg_nfft_var = tk.StringVar(
+            value=str(DEFAULT_LIVE_SG_NFFT)
+        )
+        self.live_sg_cols_var = tk.StringVar(
+            value=str(DEFAULT_LIVE_SG_COLS)
+        )
+        self.live_sg_window_var = tk.StringVar(value="Hann")
+        self.live_sg_range_var = tk.StringVar(
+            value=str(LIVE_DB_RANGE_DEFAULT)
+        )
+        self.live_sg_cmap_var = tk.StringVar(value="viridis")
+
+        self._side_label(side, "SPECTRE MOYENNÉ")
+        self._side_combo(
+            side, "POINTS FFT", self.live_spec_nfft_var,
+            [str(v) for v in SPECTRUM_NFFT_CHOICES],
+            self._on_live_spec_settings,
+        )
+        self._side_combo(
+            side, "MOYENNES", self.live_spec_avg_var,
+            [str(v) for v in SPECTRUM_AVG_CHOICES],
+            self._on_live_spec_settings,
+        )
+        self._side_combo(
+            side, "FENÊTRE", self.live_spec_window_var,
+            WINDOW_NAMES, self._on_live_spec_settings,
+        )
+
+        self._side_label(side, "SPECTROGRAMME")
+        self._side_combo(
+            side, "POINTS FFT", self.live_sg_nfft_var,
+            [str(v) for v in SPECTROGRAM_NFFT_CHOICES],
+            self._on_live_sg_settings,
+        )
+        self._side_combo(
+            side, "SALVES", self.live_sg_cols_var,
+            [str(v) for v in LIVE_SG_COL_CHOICES],
+            self._on_live_sg_settings,
+        )
+        self._side_combo(
+            side, "FENÊTRE", self.live_sg_window_var,
+            WINDOW_NAMES, self._on_live_sg_settings,
+        )
+        self._side_combo(
+            side, "PLAGE (dB)", self.live_sg_range_var,
+            [str(v) for v in DYNAMIC_RANGE_CHOICES],
+            self._on_live_sg_settings,
+        )
+        self._side_combo(
+            side, "PALETTE", self.live_sg_cmap_var,
+            CMAP_CHOICES, self._on_live_sg_settings,
+        )
+
+        self._live_button = self._lab_button(
+            side, "DÉMARRER", self._toggle_live, "accent"
+        )
+        self._live_button.pack(fill="x", pady=(12, 4))
+        self._lab_button(
+            side, "SAUVER PNG",
+            lambda: self._save_figure(self.live_fig, "live"),
+        ).pack(fill="x", pady=4)
+
+        info = tk.Frame(tab, bg=C_BG)
+        info.grid(row=2, column=0, columnspan=2, sticky="ew",
+                  padx=10, pady=(0, 8))
+        self.live_status_var = tk.StringVar(value="Arrêté.")
+        tk.Label(
+            info, textvariable=self.live_status_var, bg=C_BG,
+            fg=C_TRACE2, font=(MONO, 8, "bold"), anchor="w",
+        ).pack(side="left")
+        tk.Label(
+            info,
+            text=("CONFIGURATION LUE DANS L'ONGLET ACQUISITION  ·  "
+                  "MISE À JOUR 10 Hz"),
+            bg=C_BG, fg=C_MUTED, font=(MONO, 7),
+        ).pack(side="right")
+
+        self._update_live_sg_extent()
+        self._update_live_readouts()
+        self.live_canvas.draw_idle()
+
+    # ------------------------------------------------------------------
     # Acquisition : configuration et thread de capture
     # ------------------------------------------------------------------
     def _prepare_output(self, total_bytes: int) -> Path:
@@ -1780,6 +2015,14 @@ class DigitizerGUI(tk.Tk):
     def _start_capture(self) -> None:
         if self._worker is not None:
             return
+        if (self._live_source is not None or self._live_running
+                or self._live_starting):
+            messagebox.showinfo(
+                "Acquisition",
+                "Le live signal est actif.\n"
+                "Arrêtez-le avant de lancer une acquisition fichier.",
+            )
+            return
         digitizer = self.digitizer_var.get()
         try:
             if digitizer == DIGITIZER_USRP:
@@ -1983,6 +2226,19 @@ class DigitizerGUI(tk.Tk):
             self.load_button.configure(
                 state="normal", bg=C_PANEL2, fg=C_FG
             )
+        if hasattr(self, "_live_button"):
+            if busy:
+                self._live_button.configure(
+                    state="disabled", bg=C_PANEL2, fg=C_MUTED
+                )
+            elif not (self._live_source is not None
+                      or self._live_running or self._live_starting):
+                self._live_button.configure(
+                    text="DÉMARRER", state="normal",
+                    bg=C_ACCENT_DIM, fg="#001b12",
+                    activebackground=C_ACCENT,
+                    activeforeground="#001b12",
+                )
 
     def _poll_queue(self) -> None:
         if self._closing:
@@ -2005,6 +2261,12 @@ class DigitizerGUI(tk.Tk):
                     self._handle_capture_done(message[1])
                 elif message[0] == "extract_done":
                     self._handle_extract_done(message[1])
+                elif message[0] == "live_ready":
+                    self._handle_live_ready(message[1], message[2])
+                elif message[0] == "live_error":
+                    phase = message[2] if len(message) > 2 else "runtime"
+                    token = message[3] if len(message) > 3 else None
+                    self._handle_live_error(message[1], phase, token)
         except queue.Empty:
             pass
         self.after(100, self._poll_queue)
@@ -3172,6 +3434,620 @@ class DigitizerGUI(tk.Tk):
             self._load_capture_path(Path(result["json_path"]))
 
     # ------------------------------------------------------------------
+    # Live signal : configuration, source et boucle d'affichage
+    # ------------------------------------------------------------------
+    def _live_fs_hz(self) -> float:
+        if self._live_actual_fs is not None:
+            return float(self._live_actual_fs)
+        try:
+            return parse_float(self.fs_var.get())
+        except (TypeError, ValueError):
+            return DEFAULT_FS_HZ
+
+    def _live_freq_hz(self) -> float:
+        if self._live_actual_freq is not None:
+            return float(self._live_actual_freq)
+        try:
+            return parse_float(self.freq_var.get())
+        except (TypeError, ValueError):
+            return DEFAULT_FREQ_HZ
+
+    def _update_live_sg_extent(self) -> None:
+        if not hasattr(self, "_live_sg_image"):
+            return
+        try:
+            nfft = max(2, int(self.live_sg_nfft_var.get()))
+            cols = max(1, int(self.live_sg_cols_var.get()))
+        except (TypeError, ValueError):
+            return
+        fs_hz = self._live_fs_hz()
+        center_hz = self._live_freq_hz()
+        if not math.isfinite(fs_hz) or fs_hz <= 0:
+            fs_hz = DEFAULT_FS_HZ
+        offsets = np.fft.fftshift(np.fft.fftfreq(nfft, d=1.0 / fs_hz))
+        f_lo = (center_hz + offsets[0]) / 1e6
+        f_hi = (center_hz + offsets[-1]) / 1e6
+        span_s = max(cols - 1, 1) / LIVE_UPDATE_HZ
+        self._live_sg_image.set_extent((-span_s, 0.0, f_lo, f_hi))
+        self.live_sg_ax.set_xlim(-span_s, 0.0)
+        self.live_sg_ax.set_ylim(f_lo, f_hi)
+        self.live_spec_ax.set_xlim(
+            (center_hz - fs_hz / 2.0) / 1e6,
+            (center_hz + fs_hz / 2.0) / 1e6,
+        )
+
+    def _update_live_readouts(self) -> None:
+        if not hasattr(self, "live_ro"):
+            return
+        digitizer = self.digitizer_var.get()
+        self.live_ro["digitizer"].set(digitizer)
+
+        try:
+            center_hz = self._live_freq_hz()
+            fs_hz = self._live_fs_hz()
+            self.live_ro["cf"].set(f"{center_hz / 1e6:.6f} MHz")
+            self.live_ro["span"].set(f"{fs_hz / 1e6:.6f} MHz")
+        except (TypeError, ValueError):
+            self.live_ro["cf"].set("—")
+            self.live_ro["span"].set("—")
+
+        gain = self._live_actual_gain
+        if gain is None:
+            if digitizer == DIGITIZER_USRP:
+                try:
+                    gain = float(parse_float(self.usrp_gain_var.get()))
+                except (TypeError, ValueError):
+                    gain = None
+            elif digitizer == DIGITIZER_RTL:
+                text = self.rtl_gain_var.get().strip()
+                if text.upper() == "AUTO":
+                    gain = "AUTO"
+                else:
+                    try:
+                        gain = float(parse_float(text))
+                    except (TypeError, ValueError):
+                        gain = None
+            else:
+                try:
+                    gain = (
+                        int(self.lna_var.get())
+                        + int(self.gain_var.get())
+                        + (11 if bool(self.amp_var.get()) else 0)
+                    )
+                except (TypeError, ValueError):
+                    gain = None
+        if isinstance(gain, str):
+            self.live_ro["gain"].set(gain)
+        elif gain is None:
+            self.live_ro["gain"].set("—")
+        else:
+            self.live_ro["gain"].set(f"{float(gain):g} dB")
+
+        if self._live_running:
+            state = "LIVE"
+        elif self._live_starting:
+            state = "OUVERTURE…"
+        else:
+            state = "ARRÊTÉ"
+        self.live_ro["state"].set(state)
+        self.live_ro["rate"].set(f"{LIVE_UPDATE_HZ:g} Hz")
+
+    def _on_live_spec_settings(self) -> None:
+        if self._live_running:
+            try:
+                avg = max(1, int(self.live_spec_avg_var.get()))
+            except (TypeError, ValueError):
+                avg = DEFAULT_LIVE_SPEC_AVG
+            self._live_spec_power = deque(maxlen=avg)
+        self._update_live_readouts()
+
+    def _on_live_sg_settings(self) -> None:
+        try:
+            nfft = max(2, int(self.live_sg_nfft_var.get()))
+            cols = max(1, int(self.live_sg_cols_var.get()))
+        except (TypeError, ValueError):
+            return
+        if (self._live_sg_data is None
+                or self._live_sg_data.shape != (nfft, cols)):
+            self._live_sg_data = np.full((nfft, cols), -200.0)
+            self._live_sg_count = 0
+            self._live_sg_image.set_data(self._live_sg_data)
+        self._live_sg_image.set_cmap(self.live_sg_cmap_var.get())
+        self._live_vmax = None
+        self._update_live_sg_extent()
+        self._update_live_readouts()
+
+    def _build_live_config(self) -> live_capture.LiveConfig:
+        digitizer = self.digitizer_var.get()
+        try:
+            if digitizer == DIGITIZER_USRP:
+                freq_hz = usrp_capture.validate_frequency(
+                    parse_float(self.freq_var.get())
+                )
+                fs_hz = usrp_capture.validate_sample_rate(
+                    parse_float(self.fs_var.get())
+                )
+                gain_db = usrp_capture.validate_gain(
+                    parse_float(self.usrp_gain_var.get())
+                )
+                device_args = self.device_var.get().strip()
+                if not device_args or device_args.isdigit():
+                    device_args = usrp_capture.DEFAULT_DEVICE_ARGS
+                return live_capture.LiveConfig(
+                    digitizer=digitizer,
+                    freq_hz=freq_hz,
+                    fs_hz=fs_hz,
+                    usrp_gain_db=gain_db,
+                    device_args=device_args,
+                )
+
+            if digitizer == DIGITIZER_RTL:
+                freq_hz = rtlsdr_capture.validate_frequency(
+                    parse_float(self.freq_var.get())
+                )
+                fs_hz = rtlsdr_capture.validate_sample_rate(
+                    parse_float(self.fs_var.get())
+                )
+                gain_text = self.rtl_gain_var.get().strip()
+                if gain_text.upper() == "AUTO":
+                    gain_db = None
+                else:
+                    gain_db = rtlsdr_capture.validate_gain(
+                        parse_float(gain_text)
+                    )
+                ppm = rtlsdr_capture.validate_ppm(
+                    parse_float(self.rtl_ppm_var.get())
+                )
+                device_index = int(self.device_var.get())
+                if device_index < 0:
+                    raise ValueError(
+                        "l'index du RTL-SDR doit être positif."
+                    )
+                return live_capture.LiveConfig(
+                    digitizer=digitizer,
+                    freq_hz=freq_hz,
+                    fs_hz=fs_hz,
+                    rtl_gain_db=gain_db,
+                    rtl_ppm=ppm,
+                    rtl_bias_tee=bool(self.rtl_bias_var.get()),
+                    rtl_device_index=device_index,
+                )
+
+            freq_hz = capture.validate_frequency(
+                parse_float(self.freq_var.get())
+            )
+            fs_hz = capture.validate_sample_rate(
+                parse_float(self.fs_var.get())
+            )
+            lna_gain = capture.validate_gain(
+                "gain LNA", int(self.lna_var.get()),
+                capture.LNA_GAINS_DB,
+            )
+            vga_gain = capture.validate_gain(
+                "gain VGA", int(self.gain_var.get()),
+                capture.VGA_GAINS_DB,
+            )
+            device_index = int(self.device_var.get())
+            if device_index < 0:
+                raise ValueError("l'index du HackRF doit être positif.")
+            return live_capture.LiveConfig(
+                digitizer=digitizer,
+                freq_hz=freq_hz,
+                fs_hz=fs_hz,
+                lna_gain_db=lna_gain,
+                vga_gain_db=vga_gain,
+                amp_enabled=bool(self.amp_var.get()),
+                device_index=device_index,
+            )
+        except ValueError as exc:
+            if isinstance(exc, capture.ConfigError):
+                raise
+            raise capture.ConfigError(str(exc)) from exc
+
+    def _toggle_live(self) -> None:
+        if (self._live_source is not None or self._live_running
+                or self._live_starting):
+            self._stop_live()
+        else:
+            self._start_live()
+
+    def _start_live(self) -> None:
+        if (self._live_source is not None or self._live_running
+                or self._live_starting):
+            return
+        if self._worker is not None:
+            messagebox.showinfo(
+                "Live signal",
+                "Une acquisition fichier est en cours.\n"
+                "Attendez sa fin ou arrêtez-la avant de démarrer le live.",
+            )
+            return
+        try:
+            cfg = self._build_live_config()
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("Paramètres live invalides", str(exc))
+            self.live_status_var.set("Paramètres invalides.")
+            self._set_led("ERREUR", C_ERR)
+            return
+
+        self._live_token += 1
+        token = self._live_token
+        self._live_config = cfg
+        self._live_buffer = live_capture.LiveSampleBuffer(LIVE_MAX_SAMPLES)
+        self._live_actual_fs = None
+        self._live_actual_freq = None
+        self._live_actual_gain = None
+        self._live_vmax = None
+        self._live_spec_ref = None
+        try:
+            avg = max(1, int(self.live_spec_avg_var.get()))
+        except (TypeError, ValueError):
+            avg = DEFAULT_LIVE_SPEC_AVG
+        self._live_spec_power = deque(maxlen=avg)
+        try:
+            sg_nfft = max(2, int(self.live_sg_nfft_var.get()))
+            sg_cols = max(1, int(self.live_sg_cols_var.get()))
+        except (TypeError, ValueError):
+            sg_nfft, sg_cols = (
+                DEFAULT_LIVE_SG_NFFT, DEFAULT_LIVE_SG_COLS
+            )
+        self._live_sg_data = np.full((sg_nfft, sg_cols), -200.0)
+        self._live_sg_count = 0
+        self._live_sg_image.set_data(self._live_sg_data)
+        self._live_sg_image.set_cmap(self.live_sg_cmap_var.get())
+        self._update_live_sg_extent()
+
+        self._live_starting = True
+        self._live_running = False
+        self._live_button.configure(
+            text="INITIALISATION…", state="disabled",
+            bg=C_PANEL2, fg=C_MUTED,
+        )
+        self.live_status_var.set(f"Ouverture de {cfg.digitizer}…")
+        self.status_var.set(f"Live signal : ouverture de {cfg.digitizer}…")
+        self._set_led("LIVE…", C_WARN)
+        self._update_live_readouts()
+
+        def on_block(block: np.ndarray) -> None:
+            if self._live_buffer is not None:
+                self._live_buffer.push(block)
+
+        def on_error(message: str) -> None:
+            self._queue.put(
+                ("live_error", message, "runtime", token)
+            )
+
+        source = live_capture.LiveAcquisition(cfg, on_block, on_error)
+        self._live_source = source
+        self._live_start_thread = threading.Thread(
+            target=self._live_start_worker,
+            args=(source, token),
+            daemon=True,
+        )
+        self._live_start_thread.start()
+
+    def _live_start_worker(
+        self,
+        source: live_capture.LiveAcquisition,
+        token: int,
+    ) -> None:
+        try:
+            info = source.start()
+        except Exception as exc:  # noqa: BLE001
+            self._queue.put(("live_error", str(exc), "start", token))
+            return
+        if token != self._live_token or self._live_source is not source:
+            # L'utilisateur a arrêté le live pendant l'ouverture.
+            try:
+                source.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        self._queue.put(("live_ready", info, token))
+
+    def _handle_live_ready(self, info: dict, token: int) -> None:
+        if token != self._live_token or self._live_source is None:
+            return
+        self._live_start_thread = None
+        self._live_starting = False
+        self._live_running = True
+        try:
+            self._live_actual_fs = float(
+                info.get("actual_fs") or self._live_config.fs_hz
+            )
+            self._live_actual_freq = float(
+                info.get("actual_freq") or self._live_config.freq_hz
+            )
+        except (TypeError, ValueError):
+            self._live_actual_fs = float(self._live_config.fs_hz)
+            self._live_actual_freq = float(self._live_config.freq_hz)
+        self._live_actual_gain = info.get("actual_gain")
+        self._live_spec_ref = None
+        self._live_vmax = None
+        self._live_sg_count = 0
+        self._update_live_sg_extent()
+        self._live_button.configure(
+            text="ARRÊTER", state="normal",
+            bg="#5a1f24", fg="#ffd7d7",
+            activebackground=C_ERR, activeforeground="#ffd7d7",
+        )
+        fs_mhz = self._live_actual_fs / 1e6
+        cf_mhz = self._live_actual_freq / 1e6
+        self.live_status_var.set(
+            f"Flux actif — {cf_mhz:.6f} MHz, "
+            f"{fs_mhz:.6f} Méch/s."
+        )
+        self.status_var.set(
+            f"Live signal actif : {self._live_config.digitizer} à "
+            f"{cf_mhz:.6f} MHz, {fs_mhz:.6f} Méch/s."
+        )
+        self._set_led("LIVE", C_ACCENT)
+        self._update_live_readouts()
+        self._live_tick()
+
+    def _handle_live_error(
+        self,
+        message: str,
+        phase: str = "runtime",
+        token: Optional[int] = None,
+    ) -> None:
+        if token is not None and token != self._live_token:
+            return
+        self._stop_live(silent=True)
+        self.live_status_var.set(f"Erreur : {message}")
+        self.status_var.set(f"Live signal — erreur : {message}")
+        self._set_led("ERREUR", C_ERR)
+        if phase == "start":
+            messagebox.showerror("Live signal", message)
+        else:
+            messagebox.showwarning(
+                "Live signal", f"Flux interrompu :\n{message}"
+            )
+
+    def _stop_live(self, silent: bool = False) -> None:
+        was_active = (
+            self._live_source is not None
+            or self._live_running
+            or self._live_starting
+        )
+        self._live_token += 1
+        self._live_running = False
+        self._live_starting = False
+        if self._live_job is not None:
+            try:
+                self.after_cancel(self._live_job)
+            except Exception:  # noqa: BLE001
+                pass
+            self._live_job = None
+
+        source = self._live_source
+        self._live_source = None
+        if source is not None:
+            try:
+                source.stop()
+            except Exception as exc:  # noqa: BLE001
+                if not silent:
+                    self.status_var.set(f"Arrêt du live : {exc}")
+
+        self._live_buffer = None
+        self._live_config = None
+        self._live_actual_fs = None
+        self._live_actual_freq = None
+        self._live_actual_gain = None
+        self._live_spec_ref = None
+        self._live_vmax = None
+        try:
+            avg = max(1, int(self.live_spec_avg_var.get()))
+        except (TypeError, ValueError):
+            avg = DEFAULT_LIVE_SPEC_AVG
+        self._live_spec_power = deque(maxlen=avg)
+
+        if hasattr(self, "_live_button"):
+            self._live_button.configure(
+                text="DÉMARRER", state="normal",
+                bg=C_ACCENT_DIM, fg="#001b12",
+                activebackground=C_ACCENT, activeforeground="#001b12",
+            )
+        if hasattr(self, "live_status_var"):
+            self.live_status_var.set("Arrêté.")
+        self._update_live_readouts()
+        if not silent:
+            self._set_led("PRÊT", C_ACCENT)
+            if was_active:
+                self.status_var.set("Live signal arrêté.")
+
+    def _live_tick(self) -> None:
+        self._live_job = None
+        if not self._live_running or self._live_buffer is None:
+            return
+        try:
+            spec_nfft, spec_avg, spec_window = (
+                max(2, int(self.live_spec_nfft_var.get())),
+                max(1, int(self.live_spec_avg_var.get())),
+                self.live_spec_window_var.get(),
+            )
+            sg_nfft, sg_cols, sg_window, sg_range, sg_cmap = (
+                max(2, int(self.live_sg_nfft_var.get())),
+                max(1, int(self.live_sg_cols_var.get())),
+                self.live_sg_window_var.get(),
+                max(10, int(self.live_sg_range_var.get())),
+                self.live_sg_cmap_var.get(),
+            )
+        except (TypeError, ValueError):
+            self._live_job = self.after(LIVE_UPDATE_MS, self._live_tick)
+            return
+
+        max_nfft = max(spec_nfft, sg_nfft)
+        block, total = self._live_buffer.latest(max_nfft)
+        if total < max_nfft:
+            self._live_job = self.after(LIVE_UPDATE_MS, self._live_tick)
+            return
+
+        fs_hz = float(self._live_actual_fs or DEFAULT_FS_HZ)
+        center_hz = float(self._live_actual_freq or DEFAULT_FREQ_HZ)
+        if not math.isfinite(fs_hz) or fs_hz <= 0:
+            fs_hz = DEFAULT_FS_HZ
+
+        try:
+            # Spectre moyenné : une FFT par mise à jour, moyenne glissante.
+            spec_block = block[-spec_nfft:]
+            spec_win = make_window(spec_window, spec_nfft)
+            spec_gain = float(spec_win.sum()) ** 2
+            spectrum = np.fft.fftshift(
+                np.fft.fft(
+                    spec_block.astype(np.complex128, copy=False) * spec_win
+                )
+            )
+            power = (
+                spectrum.real ** 2 + spectrum.imag ** 2
+            ) / spec_gain
+            if self._live_spec_power.maxlen != spec_avg:
+                self._live_spec_power = deque(
+                    self._live_spec_power, maxlen=spec_avg
+                )
+            self._live_spec_power.append(power)
+            avg_power = np.mean(
+                np.asarray(self._live_spec_power), axis=0
+            )
+            db = 10.0 * np.log10(avg_power + viewer.DB_FLOOR)
+            freqs = viewer.frequency_axis_mhz(
+                fs_hz, spec_nfft, center_hz
+            )
+            self._live_spec_line.set_data(freqs, db)
+            f_left = (center_hz - fs_hz / 2.0) / 1e6
+            f_right = (center_hz + fs_hz / 2.0) / 1e6
+            self.live_spec_ax.set_xlim(f_left, f_right)
+
+            peak = float(np.max(db))
+            target_ref = math.ceil((peak + 5.0) / 10.0) * 10.0
+            target_ref = max(min(target_ref, 10.0), -200.0)
+            if self._live_spec_ref is None:
+                self._live_spec_ref = target_ref
+            elif target_ref > self._live_spec_ref:
+                self._live_spec_ref = target_ref
+            else:
+                self._live_spec_ref = max(
+                    target_ref, self._live_spec_ref - 1.0
+                )
+            ref = self._live_spec_ref
+            self.live_spec_ax.set_ylim(
+                ref - LIVE_SPEC_DB_RANGE, ref
+            )
+            ticks = [
+                ref - i * 10
+                for i in range(LIVE_SPEC_DB_RANGE // 10 + 1)
+            ]
+            self.live_spec_ax.set_yticks(ticks)
+            self.live_spec_ax.set_yticklabels(
+                [f"{tick:g}" for tick in ticks]
+            )
+            self._update_live_marker(freqs, db)
+
+            # Spectrogramme : une colonne par mise à jour, défilement.
+            sg_block = block[-sg_nfft:]
+            sg_win = make_window(sg_window, sg_nfft)
+            sg_gain = float(sg_win.sum()) ** 2
+            sg_spectrum = np.fft.fftshift(
+                np.fft.fft(
+                    sg_block.astype(np.complex128, copy=False) * sg_win
+                )
+            )
+            sg_power = (
+                sg_spectrum.real ** 2 + sg_spectrum.imag ** 2
+            ) / sg_gain
+            sg_db = 10.0 * np.log10(sg_power + viewer.DB_FLOOR)
+
+            if (self._live_sg_data is None
+                    or self._live_sg_data.shape != (sg_nfft, sg_cols)):
+                self._live_sg_data = np.full(
+                    (sg_nfft, sg_cols), -200.0
+                )
+                self._live_sg_count = 0
+                self._live_vmax = None
+                self._live_sg_image.set_data(self._live_sg_data)
+
+            if self._live_sg_count == 0:
+                self._live_sg_data[:, :] = sg_db[:, None]
+            else:
+                self._live_sg_data[:, :-1] = self._live_sg_data[:, 1:]
+                self._live_sg_data[:, -1] = sg_db
+            self._live_sg_count = min(
+                self._live_sg_count + 1, sg_cols
+            )
+            self._live_sg_image.set_data(self._live_sg_data)
+            self._live_sg_image.set_cmap(sg_cmap)
+
+            offsets = np.fft.fftshift(
+                np.fft.fftfreq(sg_nfft, d=1.0 / fs_hz)
+            )
+            f_lo = (center_hz + offsets[0]) / 1e6
+            f_hi = (center_hz + offsets[-1]) / 1e6
+            span_s = max(sg_cols - 1, 1) / LIVE_UPDATE_HZ
+            self._live_sg_image.set_extent(
+                (-span_s, 0.0, f_lo, f_hi)
+            )
+            self.live_sg_ax.set_xlim(-span_s, 0.0)
+            self.live_sg_ax.set_ylim(f_lo, f_hi)
+
+            view = (
+                self._live_sg_data[:, -self._live_sg_count:]
+                if self._live_sg_count else self._live_sg_data
+            )
+            top = float(np.max(view))
+            target_vmax = math.ceil((top + 2.0) / 5.0) * 5.0
+            if self._live_vmax is None:
+                self._live_vmax = target_vmax
+            elif target_vmax > self._live_vmax:
+                self._live_vmax = target_vmax
+            else:
+                self._live_vmax = max(
+                    target_vmax, self._live_vmax - 1.0
+                )
+            self._live_sg_image.set_clim(
+                self._live_vmax - float(sg_range),
+                self._live_vmax,
+            )
+
+            # Ne redessine que lorsque l'onglet est visible : le calcul
+            # continue en arrière-plan, mais le rendu Matplotlib ne vole
+            # pas le GIL au thread de réception quand on regarde ailleurs.
+            try:
+                visible = self.notebook.select() == str(self._live_tab)
+            except Exception:  # noqa: BLE001
+                visible = True
+            if visible:
+                self.live_canvas.draw_idle()
+            self._update_live_readouts()
+        except Exception as exc:  # noqa: BLE001
+            self._handle_live_error(f"calcul live : {exc}")
+            return
+
+        self._live_job = self.after(LIVE_UPDATE_MS, self._live_tick)
+
+    def _update_live_marker(
+        self, freqs: np.ndarray, db: np.ndarray
+    ) -> None:
+        x_lo, x_hi = self.live_spec_ax.get_xlim()
+        mask = (freqs >= x_lo) & (freqs <= x_hi)
+        if not np.any(mask):
+            self._live_peak_line.set_visible(False)
+            self._live_peak_dot.set_visible(False)
+            self._live_peak_text.set_visible(False)
+            return
+        indices = np.flatnonzero(mask)
+        index = int(indices[int(np.argmax(db[mask]))])
+        freq = float(freqs[index])
+        level = float(db[index])
+        self._live_peak_line.set_xdata([freq, freq])
+        self._live_peak_line.set_visible(True)
+        self._live_peak_dot.set_data([freq], [level])
+        self._live_peak_dot.set_visible(True)
+        self._live_peak_text.set_text(
+            f"PIC {freq:.6f} MHz   {level:+.1f} dBFS"
+        )
+        self._live_peak_text.set_visible(True)
+
+    # ------------------------------------------------------------------
     # Fermeture
     # ------------------------------------------------------------------
     def _cancel_jobs(self) -> None:
@@ -3194,6 +4070,9 @@ class DigitizerGUI(tk.Tk):
                 return
             self._stop_event.set()
             self._worker.join(timeout=5.0)
+        if (self._live_source is not None or self._live_running
+                or self._live_starting):
+            self._stop_live(silent=True)
         self._cancel_jobs()
         self._closing = True
         self.destroy()

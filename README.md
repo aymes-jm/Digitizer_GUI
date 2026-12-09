@@ -1,13 +1,15 @@
 # Acquisition et visualisation IQ — HackRF One / USRP B210 / RTL-SDR
 
-Trois scripts :
+Modules et scripts :
 
 - `hackrf_iq_capture.py` : acquisition pilotée directement via `libhackrf`
   (module Python `hackrf`), écriture en IQ int16 ou float32 little-endian ;
 - `hackrf_iq_viewer.py` : spectre moyenné 1024 points × 128 segments, avec
   un curseur pour parcourir la durée de l'acquisition ;
+- `live_capture.py` : sources temps réel HackRF One / USRP B210 / RTL-SDR
+  et tampon circulaire pour l'onglet **Live signal** ;
 - `digitizer_gui.py` : interface Tkinter complète (acquisition, spectre,
-  spectrogramme).
+  spectrogramme, live signal).
 
 ## Environnement virtuel
 
@@ -126,7 +128,15 @@ l'oscillateur local.
 |:---:|:---:|
 | ![Acquisition HackRF One](docs/screenshots/acquisition_hackrf.png) | ![Acquisition RTL-SDR](docs/screenshots/acquisition_rtl.png) |
 
-Trois onglets :
+### Live signal — USRP B210
+
+Flux réel USRP B210 à **F0 = 100 MHz**, **Fs = 10 Méch/s**, gain **30 dB**.
+Spectre de 1024 points moyenné sur 32 trames ; spectrogramme 1024 × 256
+salves, fenêtre de Hann, plage 80 dB.
+
+![Spectre et spectrogramme live USRP B210](docs/screenshots/live_signal_usrp_b210.png)
+
+Quatre onglets :
 
 1. **Acquisition** : choix du numériseur (**HackRF One** par défaut,
    **USRP B210** ou **RTL-SDR**), fréquence, Fs, **format IQ**
@@ -179,6 +189,23 @@ Trois onglets :
      sont enregistrés par défaut dans le sous-dossier `extracts/` de la
      capture source ;
    - enregistrement de la figure.
+4. **Live signal** : spectre moyenné et spectrogramme défilant calculés en
+   temps réel à partir du numériseur configuré dans l'onglet Acquisition
+   (mêmes fréquence, Fs et gains). Un bouton **DÉMARRER / ARRÊTER** pilote
+   le flux, sans écriture de fichier. Rafraîchissement à **10 Hz** :
+   - spectre : points FFT (256 à 8192), moyennage (1 à 256) et fenêtre de
+     pondération ;
+   - spectrogramme : points FFT (128 à 4096), nombre de salves affichées
+     (64 à 2048), fenêtre de pondération, plage dynamique et palette ;
+   - marqueur de pic, échelle automatique lissée et enregistrement de la
+     figure en PNG/PDF/SVG.
+   Le moyennage du spectre est glissant sur les trames d'affichage
+   successives ; le spectrogramme ajoute une colonne par mise à jour et
+   fait défiler l'image. Aucun fichier IQ n'est écrit en mode live.
+   Le live et l'acquisition fichier sont **mutuellement exclusifs** : il
+   faut arrêter l'un pour lancer l'autre. Les paramètres du numériseur sont
+   lus au démarrage du live ; les réglages de points FFT, de moyennage et de
+   fenêtres restent modifiables pendant le flux.
 
 Par défaut, les captures sont écrites dans `captures/`. Le JSON de
 métadonnées est produit automatiquement et peut être passé au viewer ou au
