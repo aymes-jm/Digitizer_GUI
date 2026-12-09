@@ -19,6 +19,8 @@ complex64 sont convertis en int16 par ``round(x * 32767)``.
 
 from __future__ import annotations
 
+import ctypes
+import glob
 import json
 import math
 import os
@@ -109,9 +111,43 @@ def _import_uhd_modules():
     return uhd
 
 
+def _prepare_uhd_images() -> None:
+    """Trouve le dossier d'images UHD (firmware B200/B210) si nécessaire."""
+    if os.environ.get("UHD_IMAGES_DIR"):
+        return
+    for candidate in (
+        "/usr/local/share/uhd/images",
+        "/usr/share/uhd/images",
+    ):
+        if os.path.isfile(os.path.join(candidate, "usrp_b200_fw.hex")):
+            os.environ["UHD_IMAGES_DIR"] = candidate
+            return
+
+
+def _preload_system_uhd() -> list[str]:
+    """Précharge une libuhd système compatible avec les bindings Python.
+
+    Certaines installations mélangent un binding Python récent avec une
+    ancienne libuhd locale (boost/Python obsolètes). Charger d'abord la
+    libuhd système dans le processus permet au binding de fonctionner.
+    """
+    loaded = []
+    candidates = sorted(
+        glob.glob("/usr/lib/*/libuhd.so.*"), reverse=True
+    )
+    for candidate in candidates:
+        try:
+            ctypes.CDLL(candidate, mode=ctypes.RTLD_GLOBAL)
+            loaded.append(candidate)
+        except OSError:
+            continue
+    return loaded
+
+
 def load_uhd():
     """Importe le module Python UHD, avec un message d'erreur explicite."""
     errors = []
+    _prepare_uhd_images()
     try:
         return _import_uhd_modules()
     except (ImportError, OSError) as exc:
@@ -131,6 +167,13 @@ def load_uhd():
                 return _import_uhd_modules()
             except (ImportError, OSError) as exc:
                 errors.append(str(exc))
+
+    # Compatibilité avec les installations UHD hétérogènes.
+    if _preload_system_uhd():
+        try:
+            return _import_uhd_modules()
+        except (ImportError, OSError) as exc:
+            errors.append(str(exc))
 
     detail = " | ".join(dict.fromkeys(errors))
     raise RuntimeError(

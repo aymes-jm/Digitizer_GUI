@@ -146,7 +146,10 @@ Trois onglets :
 
    Le mode USRP B210 utilise le driver UHD et nécessite les bindings Python
    UHD (`import uhd`). Le paquet système `libuhd` seul ne suffit pas :
-   installer `python3-uhd` ou compiler UHD avec le support Python.
+   installer `python3-uhd` ou compiler UHD avec le support Python. Si les
+   bindings Python existent mais sont liés à une ancienne `libuhd`, le
+   module tente de précharger la bibliothèque système compatible et de
+   localiser les images UHD (firmware B210).
 
    Le mode RTL-SDR utilise `pyrtlsdr` et `librtlsdr`. Plages appliquées :
    24–1766 MHz, 225–300 kéch/s ou 0,9–3,2 Méch/s. Le RTL-SDR ne descend
