@@ -135,7 +135,13 @@ Spectre de 1024 points moyenné sur 32 trames (tiers supérieur) et
 spectrogramme vertical de 1024 × 256 salves (deux tiers inférieurs), avec
 un axe des fréquences partagé, fenêtre de Hann et plage de 80 dB.
 
-![Spectre et spectrogramme live USRP B210](docs/screenshots/live_signal_usrp_b210.png)
+![Onglet Live signal avec l'USRP B210](docs/screenshots/live_mode_usrp_b210.png)
+
+*Vue complète de l'onglet **Live signal** : spectre moyenné, spectrogramme
+vertical, réglages et bouton d'arrêt. Le détail des deux tracés est donné
+ci-dessous.*
+
+![Détail spectre et spectrogramme live USRP B210](docs/screenshots/live_signal_usrp_b210.png)
 
 Quatre onglets :
 
