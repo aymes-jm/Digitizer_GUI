@@ -131,8 +131,9 @@ l'oscillateur local.
 ### Live signal — USRP B210
 
 Flux réel USRP B210 à **F0 = 100 MHz**, **Fs = 10 Méch/s**, gain **30 dB**.
-Spectre de 1024 points moyenné sur 32 trames ; spectrogramme 1024 × 256
-salves, fenêtre de Hann, plage 80 dB.
+Spectre de 1024 points moyenné sur 32 trames (tiers supérieur) et
+spectrogramme vertical de 1024 × 256 salves (deux tiers inférieurs), avec
+un axe des fréquences partagé, fenêtre de Hann et plage de 80 dB.
 
 ![Spectre et spectrogramme live USRP B210](docs/screenshots/live_signal_usrp_b210.png)
 
@@ -201,8 +202,11 @@ Quatre onglets :
      figure en PNG/PDF/SVG.
    Le moyennage du spectre est glissant sur les trames d'affichage
    successives ; le spectrogramme ajoute une colonne par mise à jour et
-   fait défiler l'image. Aucun fichier IQ n'est écrit en mode live.
-   Le live et l'acquisition fichier sont **mutuellement exclusifs** : il
+   **défile verticalement** (temps en ordonnée). Le spectre occupe le
+   **tiers supérieur** de la hauteur et le spectrogramme les **deux tiers
+   inférieurs** ; les deux partagent le même axe des fréquences, donc les
+   échelles spectrales sont alignées. Aucun fichier IQ n'est écrit en mode
+   live. Le live et l'acquisition fichier sont **mutuellement exclusifs** : il
    faut arrêter l'un pour lancer l'autre. Les paramètres du numériseur sont
    lus au démarrage du live ; les réglages de points FFT, de moyennage et de
    fenêtres restent modifiables pendant le flux.

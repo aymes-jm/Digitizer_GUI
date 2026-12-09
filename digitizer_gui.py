@@ -1623,14 +1623,18 @@ class DigitizerGUI(tk.Tk):
             figsize=(9, 5.7), dpi=100, facecolor=C_BG,
             layout="constrained",
         )
-        grid = self.live_fig.add_gridspec(2, 1, height_ratios=(3, 2))
+        # Le spectrogramme partage l'axe des fréquences avec le spectre :
+        # une seule échelle horizontale, alignée sur toute la hauteur.
+        grid = self.live_fig.add_gridspec(2, 1, height_ratios=(1, 2))
         self.live_spec_ax = self.live_fig.add_subplot(grid[0, 0])
-        self.live_sg_ax = self.live_fig.add_subplot(grid[1, 0])
+        self.live_sg_ax = self.live_fig.add_subplot(
+            grid[1, 0], sharex=self.live_spec_ax
+        )
         self._style_axes(self.live_spec_ax)
         self._style_axes(self.live_sg_ax)
         self.live_sg_ax.grid(False)
+        self.live_spec_ax.tick_params(labelbottom=False)
 
-        self.live_spec_ax.set_xlabel("FRÉQUENCE (MHz)")
         self.live_spec_ax.set_ylabel("AMPLITUDE (dBFS)")
         self.live_spec_ax.set_title(
             "SPECTRE MOYENNÉ LIVE", loc="left", color=C_ACCENT,
@@ -1661,8 +1665,8 @@ class DigitizerGUI(tk.Tk):
         ):
             artist.set_visible(False)
 
-        self.live_sg_ax.set_xlabel("TEMPS (s)")
-        self.live_sg_ax.set_ylabel("FRÉQUENCE (MHz)")
+        self.live_sg_ax.set_xlabel("FRÉQUENCE (MHz)")
+        self.live_sg_ax.set_ylabel("TEMPS (s)")
         self.live_sg_ax.set_title(
             "SPECTROGRAMME LIVE", loc="left", color=C_ACCENT,
             fontsize=10, fontweight="bold",
@@ -1672,11 +1676,15 @@ class DigitizerGUI(tk.Tk):
             (DEFAULT_LIVE_SG_NFFT, DEFAULT_LIVE_SG_COLS), -200.0
         )
         self._live_sg_count = 0
+        fs0 = self._live_fs_hz()
+        cf0 = self._live_freq_hz()
+        span0 = (DEFAULT_LIVE_SG_COLS - 1) / LIVE_UPDATE_HZ
         self._live_sg_image = self.live_sg_ax.imshow(
-            self._live_sg_data, aspect="auto", origin="lower",
+            self._live_sg_data.T, aspect="auto", origin="lower",
             cmap="viridis", interpolation="nearest",
-            extent=(-(DEFAULT_LIVE_SG_COLS - 1) / LIVE_UPDATE_HZ, 0.0,
-                    -1.0, 1.0),
+            extent=((cf0 - fs0 / 2.0) / 1e6,
+                    (cf0 + fs0 / 2.0) / 1e6,
+                    -span0, 0.0),
             vmin=-160.0, vmax=-80.0,
         )
         self._live_sg_cbar = self.live_fig.colorbar(
@@ -3456,7 +3464,6 @@ class DigitizerGUI(tk.Tk):
         if not hasattr(self, "_live_sg_image"):
             return
         try:
-            nfft = max(2, int(self.live_sg_nfft_var.get()))
             cols = max(1, int(self.live_sg_cols_var.get()))
         except (TypeError, ValueError):
             return
@@ -3464,17 +3471,14 @@ class DigitizerGUI(tk.Tk):
         center_hz = self._live_freq_hz()
         if not math.isfinite(fs_hz) or fs_hz <= 0:
             fs_hz = DEFAULT_FS_HZ
-        offsets = np.fft.fftshift(np.fft.fftfreq(nfft, d=1.0 / fs_hz))
-        f_lo = (center_hz + offsets[0]) / 1e6
-        f_hi = (center_hz + offsets[-1]) / 1e6
+        f_lo = (center_hz - fs_hz / 2.0) / 1e6
+        f_hi = (center_hz + fs_hz / 2.0) / 1e6
         span_s = max(cols - 1, 1) / LIVE_UPDATE_HZ
-        self._live_sg_image.set_extent((-span_s, 0.0, f_lo, f_hi))
-        self.live_sg_ax.set_xlim(-span_s, 0.0)
-        self.live_sg_ax.set_ylim(f_lo, f_hi)
-        self.live_spec_ax.set_xlim(
-            (center_hz - fs_hz / 2.0) / 1e6,
-            (center_hz + fs_hz / 2.0) / 1e6,
-        )
+        self._live_sg_image.set_extent((f_lo, f_hi, -span_s, 0.0))
+        self.live_sg_ax.set_xlim(f_lo, f_hi)
+        self.live_sg_ax.set_ylim(-span_s, 0.0)
+        # Axe des fréquences partagé avec le spectre.
+        self.live_spec_ax.set_xlim(f_lo, f_hi)
 
     def _update_live_readouts(self) -> None:
         if not hasattr(self, "live_ro"):
@@ -3551,7 +3555,7 @@ class DigitizerGUI(tk.Tk):
                 or self._live_sg_data.shape != (nfft, cols)):
             self._live_sg_data = np.full((nfft, cols), -200.0)
             self._live_sg_count = 0
-            self._live_sg_image.set_data(self._live_sg_data)
+            self._live_sg_image.set_data(self._live_sg_data.T)
         self._live_sg_image.set_cmap(self.live_sg_cmap_var.get())
         self._live_vmax = None
         self._update_live_sg_extent()
@@ -3964,35 +3968,34 @@ class DigitizerGUI(tk.Tk):
                 )
                 self._live_sg_count = 0
                 self._live_vmax = None
-                self._live_sg_image.set_data(self._live_sg_data)
+                self._live_sg_image.set_data(self._live_sg_data.T)
 
             if self._live_sg_count == 0:
-                self._live_sg_data[:, :] = sg_db[:, None]
+                self._live_sg_data[:, -1] = sg_db
             else:
                 self._live_sg_data[:, :-1] = self._live_sg_data[:, 1:]
                 self._live_sg_data[:, -1] = sg_db
             self._live_sg_count = min(
                 self._live_sg_count + 1, sg_cols
             )
-            self._live_sg_image.set_data(self._live_sg_data)
+
+            # Pendant le remplissage initial, n'affiche que les colonnes
+            # réellement acquises : l'axe temps grandit jusqu'à la durée
+            # maximale, puis l'image défile verticalement.
+            count = self._live_sg_count
+            view = self._live_sg_data[:, sg_cols - count:]
+            self._live_sg_image.set_data(view.T)
             self._live_sg_image.set_cmap(sg_cmap)
 
-            offsets = np.fft.fftshift(
-                np.fft.fftfreq(sg_nfft, d=1.0 / fs_hz)
-            )
-            f_lo = (center_hz + offsets[0]) / 1e6
-            f_hi = (center_hz + offsets[-1]) / 1e6
-            span_s = max(sg_cols - 1, 1) / LIVE_UPDATE_HZ
+            f_lo = (center_hz - fs_hz / 2.0) / 1e6
+            f_hi = (center_hz + fs_hz / 2.0) / 1e6
+            span_s = max(count - 1, 1) / LIVE_UPDATE_HZ
             self._live_sg_image.set_extent(
-                (-span_s, 0.0, f_lo, f_hi)
+                (f_lo, f_hi, -span_s, 0.0)
             )
-            self.live_sg_ax.set_xlim(-span_s, 0.0)
-            self.live_sg_ax.set_ylim(f_lo, f_hi)
+            self.live_sg_ax.set_xlim(f_lo, f_hi)
+            self.live_sg_ax.set_ylim(-span_s, 0.0)
 
-            view = (
-                self._live_sg_data[:, -self._live_sg_count:]
-                if self._live_sg_count else self._live_sg_data
-            )
             top = float(np.max(view))
             target_vmax = math.ceil((top + 2.0) / 5.0) * 5.0
             if self._live_vmax is None:
